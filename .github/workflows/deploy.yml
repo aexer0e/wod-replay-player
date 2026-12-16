@@ -66,10 +66,14 @@ jobs:
         run: node scripts/build-site.mjs --audio ../site/audio --maps ../site/maps --tournaments ../site/tournaments
 
       - name: Upload the site
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: app/build/site
 
+      # Pages can briefly list zero artifacts immediately after a successful upload.
+      - name: Allow time for Pages artifact indexing
+        run: sleep 20
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
