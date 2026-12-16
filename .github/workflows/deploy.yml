@@ -18,22 +18,20 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    name: Build and deploy
+  build:
+    name: Build and upload
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
+      artifact_name: ${{ steps.release.outputs.artifact_name }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Check out the sound files, maps and tournaments
         uses: actions/checkout@v4
@@ -65,15 +63,89 @@ jobs:
         working-directory: app
         run: node scripts/build-site.mjs --audio ../site/audio --maps ../site/maps --tournaments ../site/tournaments
 
+      - name: Identify this build
+        id: release
+        run: |
+          commit=$(git -C app rev-parse HEAD)
+          test "$(jq -r .commit app/build/site/version.json)" = "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=github-pages-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
       - name: Upload the site
+        id: upload
         uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.release.outputs.artifact_name }}
           path: app/build/site
 
-      # Pages can briefly list zero artifacts immediately after a successful upload.
-      - name: Allow time for Pages artifact indexing
-        run: sleep 20
+  deploy:
+    name: Deploy the uploaded site
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Re-run failed jobs to reuse the successful build while its artifact is retained.
+      - name: Wait for this build's artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ID: ${{ needs.build.outputs.artifact_id }}
+          EXPECTED_NAME: ${{ needs.build.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_ID" =~ ^[0-9]+$ && -n "$EXPECTED_NAME" ]] || {
+            echo "::error::The build returned no artifact ID or name"
+            exit 1
+          }
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$EXPECTED_NAME"
+          for delay in 0 2 4 8 16 30 30 30; do
+            sleep "$delay"
+            echo "Checking run $GITHUB_RUN_ID for $EXPECTED_NAME (ID $EXPECTED_ID)"
+            if ! response=$(timeout 15 gh api "$endpoint"); then
+              echo "::warning::Artifact lookup failed. Retrying within the readiness window."
+              continue
+            fi
+            jq -c '{total_count, artifacts: [.artifacts[] | {id,name,size_in_bytes,expired}]}' <<< "$response"
+            if jq -e --arg name "$EXPECTED_NAME" --arg id "$EXPECTED_ID" '
+              .total_count == 1 and (.artifacts[0] |
+                (.id | tostring) == $id and .name == $name and .size_in_bytes > 0 and .expired == false)
+            ' <<< "$response" >/dev/null; then
+              exit 0
+            fi
+          done
+          echo "::error::Expected artifact $EXPECTED_ID missing or unusable. Retry failed jobs, or rebuild if expired."
+          exit 1
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}
+
+  verify:
+    name: Verify the public commit
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions: {}
+    steps:
+      - name: Check the version served by the public site
+        env:
+          EXPECTED: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          url=https://aexer0e.dev/wod-replay-player/version.json
+          for delay in 0 5 10 20 30 45 60 60; do
+            sleep "$delay"
+            live=$(curl -fsSL --max-time 15 "$url?run=$GITHUB_RUN_ID&check=$SECONDS" | jq -r .commit) || live=unavailable
+            echo "Expected $EXPECTED, received $live"
+            if [[ -n "$EXPECTED" && "$live" == "$EXPECTED" ]]; then exit 0; fi
+          done
+          echo "::error::Public version did not converge. Retry verification without redeploying."
+          exit 1
